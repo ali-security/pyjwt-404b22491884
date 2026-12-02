@@ -414,6 +414,86 @@ class TestJWS:
 
         assert 'Invalid crypto padding' in str(exc.value)
 
+    def test_decode_rejects_non_canonical_crypto_segment(self, jws, payload):
+        secret = 'a' * 32
+        token = force_unicode(jws.encode(payload, secret, algorithm='HS256'))
+        header, encoded_payload, signature = token.split('.')
+        mutated_token = '.'.join((header, encoded_payload, signature + '!!!!'))
+
+        with pytest.raises(DecodeError, match='Invalid crypto padding'):
+            jws.decode(mutated_token, secret, algorithms=['HS256'])
+
+    @pytest.mark.parametrize(('index', 'name'), [(0, 'header'), (1, 'payload')])
+    def test_decode_rejects_non_canonical_header_and_payload_segments(
+            self, jws, payload, index, name):
+        secret = 'a' * 32
+        token = force_unicode(jws.encode(payload, secret, algorithm='HS256'))
+        segments = token.split('.')
+        segments[index] += '!!!!'
+        mutated_token = '.'.join(segments)
+
+        with pytest.raises(DecodeError, match='Invalid %s padding' % name):
+            jws.get_unverified_header(mutated_token)
+
+        with pytest.raises(DecodeError, match='Invalid %s padding' % name):
+            jws.decode(mutated_token, secret, algorithms=['HS256'])
+
+    def test_decode_rejects_non_canonical_trailing_bits_in_crypto_segment(
+            self, jws, payload):
+        alphabet = (
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+        )
+        secret = 'a' * 32
+        token = force_unicode(jws.encode(payload, secret, algorithm='HS256'))
+        header, encoded_payload, signature = token.split('.')
+        # A 32-byte HS256 signature leaves 2 unused bits in its last
+        # character; setting one gives a different string for the same bytes.
+        malleable = signature[:-1] + alphabet[alphabet.index(signature[-1]) + 1]
+        assert malleable != signature
+        assert base64url_decode(malleable) == base64url_decode(signature)
+        mutated_token = '.'.join((header, encoded_payload, malleable))
+
+        with pytest.raises(DecodeError, match='Invalid crypto padding'):
+            jws.decode(mutated_token, secret, algorithms=['HS256'])
+
+    def test_decode_accepts_padded_crypto_segment(self, jws, payload):
+        secret = 'a' * 32
+        token = force_unicode(jws.encode(payload, secret, algorithm='HS256'))
+        header, encoded_payload, signature = token.split('.')
+        pad = '=' * ((4 - len(signature) % 4) % 4)
+        assert pad, (
+            'HS256 signatures should need padding when restored to 4-char groups'
+        )
+        padded_token = '.'.join((header, encoded_payload, signature + pad))
+
+        assert jws.decode(padded_token, secret, algorithms=['HS256']) == payload
+
+    def test_decode_rejects_embedded_padding_in_crypto_segment(self, jws, payload):
+        secret = 'a' * 32
+        token = force_unicode(jws.encode(payload, secret, algorithm='HS256'))
+        header, encoded_payload, signature = token.split('.')
+        mutated_token = '.'.join(
+            (header, encoded_payload, signature[:2] + '=' + signature[2:])
+        )
+
+        with pytest.raises(DecodeError, match='Invalid crypto padding'):
+            jws.decode(mutated_token, secret, algorithms=['HS256'])
+
+    @pytest.mark.parametrize(
+        ('segment', 'decoded'),
+        [(b'Zg', b'f'), (b'Zg==', b'f'), (b'Zm8=', b'fo')],
+    )
+    def test_decode_accepts_canonical_base64url_padding(self, segment, decoded):
+        assert PyJWS._decode_base64url_segment(segment, 'crypto') == decoded
+
+    @pytest.mark.parametrize(
+        'segment',
+        [b'Zg===', b'Zg=', b'a', b'Z?==', b'Zh', b'Zh=='],
+    )
+    def test_decode_rejects_invalid_base64url_padding(self, segment):
+        with pytest.raises(DecodeError, match='Invalid crypto padding'):
+            PyJWS._decode_base64url_segment(segment, 'crypto')
+
     def test_decode_with_algo_none_should_fail(self, jws, payload):
         jws_message = jws.encode(payload, key=None, algorithm=None)
 
